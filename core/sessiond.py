@@ -43,10 +43,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 WWW_DIR = "/srv/www"
 PORT = 8080
 PIN_FILE = "/data/.term_pin"
+CONSENT_FILE = "/data/.privacy_consent"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 ALLOWED_ROOTS = []
+
+
+def consent_granted():
+    """首次使用隐私政策同意：服务端留痕（/data/.privacy_consent）。
+    不依赖浏览器 localStorage——测试环境换浏览器/清缓存后弹窗依然强制出现。"""
+    return os.path.isfile(CONSENT_FILE)
 
 
 def _load_pin():
@@ -538,6 +545,91 @@ class Handler(BaseHTTPRequestHandler):
                 return token_valid(v)
         return False
 
+    def send_redirect(self, location):
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+    def send_html(self, html, code=200):
+        body = html.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def consent_page(self, declined=False):
+        """首次使用隐私政策同意页（服务端强制：未同意前所有路径 302 到此页）。
+        同意写入 /data/.privacy_consent（服务端留痕，不依赖浏览器存储）。"""
+        decline_html = ('<div class="err">未同意隐私政策时无法使用本应用。</div>'
+                        if declined else "")
+        html = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NasOC 编程终端 · 隐私政策与用户协议</title>
+<style>
+body{font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;
+     background:#101014;color:#e6e6ea;margin:0;padding:24px;
+     display:flex;justify-content:center}
+.card{background:#18181d;border-radius:12px;max-width:760px;width:100%;
+      padding:28px;box-sizing:border-box}
+h1{font-size:20px;margin:0 0 14px;color:#e6e6ea}
+h3{font-size:15px;margin:16px 0 8px;color:#7aa2e3}
+p,li{line-height:1.7;font-size:14px;color:#c9c9d1}
+ul{margin:8px 0;padding-left:20px}
+a{color:#7aa2e3}
+.btn{display:inline-block;background:#2f7d5f;color:#fff;border:0;border-radius:8px;
+     padding:10px 26px;font-size:15px;cursor:pointer;margin-top:18px}
+.btn.secondary{background:#33333a;color:#c9c9d1}
+.err{color:#e05555;font-size:14px;margin-top:14px}
+.privacy-body{max-height:46vh;overflow:auto;border:1px solid #2a2a33;
+              border-radius:8px;padding:16px}
+.meta{color:#8a8a96;font-size:12px;margin-top:14px}
+</style></head><body><div class="card">
+<h1>隐私政策与用户协议</h1>
+<p><b>NasOC 编程终端</b> 是一款运行在您自有 NAS 设备上的本地编程工具。在使用前，请阅读并同意以下条款：</p>
+<div class="privacy-body">
+<h3>一、数据安全</h3>
+<ul>
+<li>本应用<b>没有开发者侧服务器</b>，所有数据存储在您的 NAS 设备本地</li>
+<li>我们不上传、不收集、不分析任何用户个人信息或使用行为</li>
+<li>您的代码、配置、凭据完全由您自己掌控</li>
+</ul>
+<h3>二、第三方服务</h3>
+<ul>
+<li>AI 编程功能需由您自行配置第三方模型服务商的 API Key</li>
+<li>与模型服务商的交互由您主动发起，相关数据政策以服务商条款为准</li>
+<li>我们推荐使用已完成国家算法备案的正规服务商</li>
+</ul>
+<h3>三、用户责任</h3>
+<ul>
+<li>请妥善保管您的 API Key 和访问口令</li>
+<li>请遵守所在国家/地区的法律法规</li>
+<li>请勿将本工具用于非法用途</li>
+</ul>
+<p style="margin-top:16px;">完整的隐私政策请查看：<a href="https://github.com/firewelly/nasoc/blob/main/PRIVACY.md" target="_blank">隐私政策全文</a></p>
+</div>
+""" + decline_html + """
+<button class="btn" onclick="agree()">同意并使用</button>
+<button class="btn secondary" onclick="decline()">不同意</button>
+<div id="declineBox" class="err" style="display:none">未同意隐私政策时无法使用本应用。您可随时刷新本页重新选择。</div>
+<p class="meta">同意记录将保存在本 NAS 设备上（不含任何个人信息）。</p>
+<script>
+async function agree(){
+  try { await fetch('/api/consent', {method:'POST'}); } catch(e) {}
+  try { localStorage.setItem('nasoc_privacy_consent', Date.now().toString()); } catch(e) {}
+  location.href = '/';
+}
+function decline(){
+  document.getElementById('declineBox').style.display = 'block';
+}
+</script>
+</div></body></html>"""
+        return html
+
     def send_json(self, obj, code=200, headers=None):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
@@ -598,6 +690,15 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/health":
                 self.send_json({"ok": True, "ts": int(time.time())})
+            elif path == "/consent":
+                declined = query.get("declined") == ["1"]
+                return self.send_html(self.consent_page(declined))
+            elif path == "/privacy":
+                return self.send_html(self.consent_page(False))
+            elif not consent_granted():
+                # 首次使用强制同意：未同意前所有路径 302 到同意页
+                # （服务端强制，不依赖浏览器 localStorage；/api/health 除外保证平台探活）
+                return self.send_redirect("/consent")
             elif path == "/api/pin-challenge":
                 if not TERM_PIN:
                     self.send_json({"error": "未启用访问口令"}, 404)
@@ -644,6 +745,15 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         query = urllib.parse.parse_qs(parsed.query)
         try:
+            if parsed.path == "/api/consent":
+                # 首次使用隐私政策同意：服务端留痕（0700 文件，不含个人信息）
+                try:
+                    fd = os.open(CONSENT_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    os.write(fd, str(int(time.time())).encode("utf-8"))
+                    os.close(fd)
+                except OSError:
+                    pass
+                return self.send_json({"ok": True})
             if parsed.path == "/api/pin-login":
                 if not TERM_PIN:
                     self.send_json({"error": "未启用访问口令"}, 404)
