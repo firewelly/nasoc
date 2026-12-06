@@ -21,6 +21,7 @@ support_arch:
 
 product_series:
   - nasync
+  - homeagent
 
 supports:
   - pc
